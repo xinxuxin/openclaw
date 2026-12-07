@@ -4,6 +4,8 @@
 // --tls adds a pinned self-signed TLS hop (requires openssl); neither mode models DNS or loss.
 // --workspace <fixed checkout> uses the same read-only workspace for all samples; default is empty.
 // --fs-counts records JS filesystem calls in a separate instrumented pass (not kernel syscalls).
+// --inference continues through the first model request with a synthetic response.
+// Accept lower median/p95 admission-to-inference latency, with identical input and request counts.
 // Five interleaved fresh processes per bundle after priming. Add --profile for a separate CPU pass.
 // Accept lower median/p95 entry-to-admission and CPU, preserving the admission request bytes.
 import assert from "node:assert/strict";
@@ -27,6 +29,7 @@ import { projectAgentToolDefinition } from "../../src/agents/prepared-tool-defin
 import { createWorkerPlacementTools } from "../../src/worker/worker-placement-tools.js";
 
 const args = process.argv.slice(2);
+const inference = args.includes("--inference");
 const tls = args.includes("--tls");
 const rttIndex = args.indexOf("--rtt-ms");
 const rttMs = rttIndex < 0 ? 0 : Number(args[rttIndex + 1]);
@@ -44,7 +47,7 @@ if (workspaceIndex >= 0) {
   args.splice(workspaceIndex, 2);
 }
 const [output, ...entries] = args
-  .filter((arg) => arg !== "--profile" && arg !== "--fs-counts" && arg !== "--tls")
+  .filter((arg) => !["--profile", "--fs-counts", "--tls", "--inference"].includes(arg))
   .map((arg) => path.resolve(arg));
 assert(output && entries.length, "Pass an output directory and built worker entrypoints");
 await mkdir(output, { recursive: true });
@@ -76,6 +79,7 @@ const tlsOptions = tls
   : undefined;
 const rows: Record<string, number | string | boolean | number[]>[] = [];
 let admissionBytes: string | undefined;
+let inferenceBytes: string | undefined;
 for (let sample = -1; sample < (profile ? 1 : 5); sample++) {
   for (const entry of sample % 2 === 0 ? entries.toReversed() : entries) {
     const label = String(entries.indexOf(entry));
@@ -207,9 +211,13 @@ for (let sample = -1; sample < (profile ? 1 : 5); sample++) {
     const preAdmissionRequests: string[] = [];
     let helloAt = 0;
     let admitAt = 0;
+    let inferenceAt = 0;
+    let inputCommits = 0;
+    const requests: string[] = [];
     gateway.on("connection", (socket) =>
       socket.on("message", (data) => {
         const frame = JSON.parse(rawDataToString(data));
+        requests.push(frame.method);
         if (!admitAt) {
           preAdmissionRequests.push(frame.method);
         }
@@ -261,7 +269,68 @@ for (let sample = -1; sample < (profile ? 1 : 5); sample++) {
             admissionBytes,
             "Startup must preserve the prepared prompt and history",
           );
-          payload = { outcome: "block" };
+          payload = inference ? { outcome: "allow", baseLeafId: null } : { outcome: "block" };
+        } else if (inference && frame.method === "worker.transcript.commit") {
+          if (!inferenceAt) {
+            inputCommits++;
+          }
+          payload = {
+            entryIds: frame.params.messages.map(
+              (_: unknown, index: number) => `entry-${frame.params.seq}-${index}`,
+            ),
+            newLeafId: `leaf-${frame.params.seq}`,
+          };
+        } else if (inference && frame.method === "worker.inference.start") {
+          assert.equal(inferenceAt, 0, "Exactly one provider request per turn");
+          assert(inputCommits > 0, "Input commit must precede inference on the socket");
+          inferenceAt = performance.timeOrigin + performance.now();
+          const normalized = JSON.stringify(frame.params.context, (key, value) =>
+            key === "timestamp" ? 0 : value,
+          ).replaceAll(workspaceDir, "<workspace>");
+          inferenceBytes ??= normalized;
+          assert.equal(normalized, inferenceBytes, "Inference must preserve the prepared input");
+          socket.send(
+            JSON.stringify({
+              type: "res",
+              id: frame.id,
+              ok: true,
+              payload: { status: "accepted" },
+            }),
+          );
+          const { runEpoch, sessionId, runId, turnId } = frame.params;
+          socket.send(
+            JSON.stringify({
+              type: "event",
+              event: "worker.inference.terminal",
+              payload: {
+                runEpoch,
+                sessionId,
+                runId,
+                turnId,
+                seq: 1,
+                outcome: {
+                  type: "done",
+                  message: {
+                    role: "assistant",
+                    api: "openai-responses",
+                    ...descriptor.assignment.modelRef,
+                    content: [{ type: "text", text: "Synthetic benchmark reply." }],
+                    stopReason: "stop",
+                    timestamp: 1,
+                    usage: {
+                      input: 1,
+                      output: 1,
+                      cacheRead: 0,
+                      cacheWrite: 0,
+                      totalTokens: 2,
+                      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+                    },
+                  },
+                },
+              },
+            }),
+          );
+          return;
         } else {
           assert.equal(frame.method, "worker.live-event");
           payload = { ackedSeq: frame.params.seq };
@@ -315,6 +384,9 @@ process.once('exit',()=>writeFileSync(${JSON.stringify(metrics)},JSON.stringify(
       assert.match(stdout, /"status":"completed"/);
       assert(admitAt > helloAt);
       assert.deepEqual(preAdmissionRequests, ["connect", "worker.turn.admit"]);
+      if (inference) {
+        assert(inferenceAt > admitAt);
+      }
       await writeFile(path.join(root, "stderr.log"), stderr);
       const usage = JSON.parse(await readFile(metrics, "utf8"));
       const row = {
@@ -327,6 +399,14 @@ process.once('exit',()=>writeFileSync(${JSON.stringify(metrics)},JSON.stringify(
         entryToHelloMs: helloAt - usage.entry,
         helloToAdmitMs: admitAt - helloAt,
         entryToAdmitMs: admitAt - usage.entry,
+        ...(inference
+          ? {
+              admitToInferenceMs: inferenceAt - admitAt,
+              entryToInferenceMs: inferenceAt - usage.entry,
+              inputCommits,
+              requests: requests.length,
+            }
+          : {}),
         cpuMs: (usage.userCPUTime + usage.systemCPUTime) / 1000,
         maxRssKiB: usage.maxRSS,
         ...(countFs
